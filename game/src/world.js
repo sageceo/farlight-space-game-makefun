@@ -1,509 +1,358 @@
-// FARLIGHT's world: the map of the Veridia Reach, the ship, and every rule that
-// moves them — thrust and drift, fuel, scanning, the Shroud, flares, asteroids,
-// beacons and the run home. One fixed step (STEP) advances it; the renderer only
-// draws what this file owns.
+// The world of FARLIGHT: the Reach, the ship, and the rules. Pure simulation —
+// no browser globals at import time, so the headless autopilot and the
+// browser loop both drive the same code through world.update(dt, input).
+import { CONFIG } from './config.js';
+import { SYSTEMS, WORLDS, BEACON_LINE, CHART_LINE, EDDY_LINE, ALL_BEACONS_LINE, DOCK_LINE, SCOOP_LINE, INTRO_LINES } from './names.js';
+import { makeRng } from './random.js';
 
-import {
-  ASTEROID,
-  BEACONS,
-  FIELD,
-  FUEL,
-  HULL,
-  MAP,
-  SCAN,
-  SHIP,
-  SHROUD,
-  STARS,
-  STEP,
-} from './config.js';
-import { createRandom, int, pick, range } from './random.js';
-import {
-  BEACON_LINES,
-  FINDINGS,
-  HOME_STATION,
-  SYSTEMS,
-  WORLDS,
-} from './names.js';
-
-export const EVENT_NONE = 0;
-export const EVENT_SCAN = 1;
-export const EVENT_BEACON = 2;
-export const EVENT_HIT = 4;
-export const EVENT_FLARE = 8;
-export const EVENT_DOCK = 16;
-export const EVENT_WIN = 32;
-export const EVENT_OVER = 64;
-export const EVENT_CACHE = 128;
-export const EVENT_ANOMALY = 256;
-export const EVENT_SCOOP = 512;
-export const EVENT_SCAN_START = 1024;
-
-const TAU = Math.PI * 2;
-
-/** System x/y anchors, west to east, with a little seeded jitter at build. */
-const ANCHORS = [
-  { x: 450, y: 1500 },
-  { x: 1150, y: 900 },
-  { x: 1750, y: 2100 },
-  { x: 2350, y: 800 },
-  { x: 2950, y: 1900 },
-  { x: 3600, y: 1000 },
-  { x: 4300, y: 1600 },
-];
-
-const STAR_HUES = [38, 28, 190, 150, 265, 330, 210];
-
-/** Systems whose planets can hide a Charter Beacon. */
-const BEACON_SYSTEMS = ['Thale', 'Voss', 'Ilya', 'Sable', 'Nyx'];
-
-function distance(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function angleTo(ax, ay, bx, by) {
-  return Math.atan2(by - ay, bx - ax);
-}
-
-/** Shortest signed turn from `from` to `to`, in radians. */
-export function angleDelta(from, to) {
-  let d = (to - from) % TAU;
-  if (d > Math.PI) d -= TAU;
-  if (d < -Math.PI) d += TAU;
+function angleDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
   return d;
 }
 
-export function formatTime(seconds) {
-  const total = Math.max(0, Math.floor(seconds));
-  const minutes = Math.floor(total / 60);
-  const secs = total % 60;
-  return `T+${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+function fmtClock(t) {
+  const s = Math.max(0, Math.floor(t));
+  const m = Math.floor(s / 60);
+  return `T+${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
 export function createWorld(seed) {
-  const random = createRandom(seed);
+  const rng = makeRng(seed);
+  const systems = SYSTEMS.map((def, i) => ({
+    ...def,
+    x: i * CONFIG.systemGap,
+    y: rng.range(-260, 260),
+  }));
+
+  // Worlds sit on seeded orbits around their system's star.
+  const worlds = WORLDS.map((def) => {
+    const sys = systems[def.system];
+    const orbit = rng.range(260, 430);
+    const angle = rng.range(0, Math.PI * 2);
+    return {
+      ...def,
+      system: def.system,
+      x: sys.x + Math.cos(angle) * orbit,
+      y: sys.y + Math.sin(angle) * orbit * 0.62,
+      scanned: false,
+      beacon: false,
+      anomaly: null,
+      scanProgress: 0,
+    };
+  });
+
+  // Five beacons: one world in each of five different systems, never Meridian.
+  const beaconSystems = rng.shuffle([1, 2, 3, 4, 5, 6]).slice(0, CONFIG.beaconCount);
+  beaconSystems.forEach((sysIndex) => {
+    const candidates = worlds.filter((w) => w.system === sysIndex);
+    rng.pick(candidates).beacon = true;
+  });
+
+  // Two anomalies on non-beacon, non-home worlds.
+  const anomalyPool = rng.shuffle(worlds.filter((w) => !w.beacon && w.system !== 0));
+  anomalyPool[0].anomaly = 'chart';
+  anomalyPool[1].anomaly = 'eddy';
+
+  // Asteroid belts: five rocks per system, drifting on slow orbits.
+  const asteroids = [];
+  systems.forEach((sys) => {
+    for (let i = 0; i < CONFIG.asteroidCount; i += 1) {
+      const angle = rng.range(0, Math.PI * 2);
+      asteroids.push({
+        system: systems.indexOf(sys),
+        angle,
+        orbit: CONFIG.asteroidOrbit + rng.range(-70, 70),
+        speed: rng.range(0.02, 0.06) * (rng.next() < 0.5 ? 1 : -1),
+        x: 0,
+        y: 0,
+        r: CONFIG.asteroidRadius,
+      });
+    }
+  });
+
+  const station = { x: systems[0].x - 350, y: systems[0].y + 180 };
+
   const state = {
+    seed,
+    screen: 'title', // title | playing | paused | won | lost
     time: 0,
-    fuel: FUEL.max,
-    hull: HULL.max,
+    fuel: CONFIG.fuelMax,
+    hull: CONFIG.hullMax,
     data: 0,
     beacons: 0,
-    chartRevealed: false,
-    shroudX: SHROUD.startX,
-    shroudCalmUntil: 0,
-    ship: { x: 0, y: 0, vx: 0, vy: 0, angle: 0, thrusting: false, invulnerable: 0 },
-    systems: [],
-    caches: [],
-    particles: [],
-    log: [],
-    scan: { planet: null, progress: 0 },
+    distance: 0,
+    won: false,
+    over: false,
+    endLine: '',
     docked: false,
     scooping: false,
-    inShroud: false,
-    won: false,
-    over: null,
-    stats: { scanned: 0, distance: 0, flares: 0 },
+    scanning: null, // the world currently being scanned
+    shroudX: CONFIG.shroudStartX,
+    shroudSeconds: 0,
+    banner: null,
+    bannerAt: 0,
+    status: '',
+    log: [],
+    stats: { scanned: 0, strikes: 0 },
+    strikeImmuneUntil: 0,
   };
 
-  function log(text, kind) {
-    state.log.push({ t: formatTime(state.time), text, kind: kind ?? 'info' });
-    if (state.log.length > 8) state.log.shift();
+  const world = {
+    state,
+    systems,
+    worlds,
+    asteroids,
+    station,
+    rng,
+    update,
+    log,
+    start,
+    togglePause,
+    restart,
+  };
+
+  function log(text, kind = 'info') {
+    state.log.push({ t: state.time, text, kind });
+    if (state.log.length > 40) state.log.splice(0, state.log.length - 40);
   }
 
-  function spawnParticles(x, y, count, colour, speed) {
-    for (let i = 0; i < count; i += 1) {
-      if (state.particles.length > 220) return;
-      const a = random() * TAU;
-      const s = range(random, speed * 0.3, speed);
-      state.particles.push({
-        x, y,
-        vx: Math.cos(a) * s,
-        vy: Math.sin(a) * s,
-        life: range(random, 0.4, 0.9),
-        maxLife: 0.9,
-        colour,
-        size: range(random, 1.5, 3.5),
-      });
-    }
+  function start() {
+    state.screen = 'playing';
   }
 
-  function build() {
-    state.systems = SYSTEMS.map((def, index) => {
-      const anchor = ANCHORS[index];
-      const x = anchor.x + range(random, -60, 60);
-      const y = anchor.y + range(random, -60, 60);
-      const system = {
-        name: def.name,
-        tag: def.tag,
-        x, y,
-        starRadius: range(random, 46, 62),
-        starHue: STAR_HUES[index],
-        flareAt: range(random, 18, 30),
-        flareWarnAt: 0,
-        flaring: false,
-        planets: [],
-        station: null,
-        asteroids: [],
-      };
-      const worlds = WORLDS[def.name];
-      worlds.forEach((w, wi) => {
-        const angle = range(random, 0, TAU);
-        const orbit = w.kind === 'giant' ? 300 : range(random, 150, 260);
-        const planet = {
-          name: w.name,
-          kind: w.kind,
-          trait: w.trait,
-          x: x + Math.cos(angle) * orbit,
-          y: y + Math.sin(angle) * orbit,
-          radius: w.kind === 'giant' ? 52 : w.kind === 'moon' ? 16 : range(random, 24, 34),
-          hue: int(random, 0, 359),
-          scanned: false,
-          hasBeacon: false,
-          finding: null,
-          anomaly: null,
-        };
-        system.planets.push(planet);
-      });
-      if (def.name === 'Meridian') {
-        system.station = { name: HOME_STATION, x: x + 190, y: y - 120 };
-        system.planets[0].scanned = true; // Hearth is charted before launch.
-      }
-      if (def.name === 'Ilya' || def.name === 'Ostran') {
-        for (let i = 0; i < ASTEROID.perField; i += 1) {
-          const a = random() * TAU;
-          const r = range(random, 320, 560);
-          system.asteroids.push({
-            x: x + Math.cos(a) * r,
-            y: y + Math.sin(a) * r,
-            vx: range(random, -ASTEROID.driftMax, ASTEROID.driftMax),
-            vy: range(random, -ASTEROID.driftMax, ASTEROID.driftMax),
-            radius: range(random, ASTEROID.radiusMin, ASTEROID.radiusMax),
-            spin: range(random, -0.6, 0.6),
-            angle: random() * TAU,
-          });
-        }
-      }
-      return system;
-    });
-
-    // One beacon per beacon system, on a non-giant world.
-    BEACON_SYSTEMS.forEach((name) => {
-      const system = state.systems.find((s) => s.name === name);
-      const candidates = system.planets.filter((p) => p.kind !== 'giant');
-      pick(random, candidates).hasBeacon = true;
-    });
-
-    // Every other world gets a finding; anomalies hide among them.
-    state.systems.forEach((system) => {
-      system.planets.forEach((planet) => {
-        if (planet.scanned || planet.hasBeacon) return;
-        const roll = random();
-        if (roll < 0.38) planet.finding = 'mineral';
-        else if (roll < 0.62) planet.finding = 'bio';
-        else if (roll < 0.8) planet.finding = 'hazard';
-        else {
-          planet.finding = 'anomaly';
-          planet.anomaly = pick(random, ['cache', 'chart', 'calm']);
-        }
-      });
-    });
-
-    state.ship.x = state.systems[0].station.x;
-    state.ship.y = state.systems[0].station.y + 90;
-    state.ship.angle = -Math.PI / 2;
-    log('Launch from Meridian Station. The Reach is uncharted.', 'info');
-    log('Charter: secure 5 beacons, then come home.', 'good');
+  function togglePause() {
+    if (state.screen === 'playing') state.screen = 'paused';
+    else if (state.screen === 'paused') state.screen = 'playing';
   }
 
-  function nearestUnscannedPlanet() {
+  function restart() {
+    // Rebuild in place: keep this state object's identity (every closure
+    // holds it) and swap its fields for a fresh run's.
+    const fresh = createWorld(seed);
+    Object.keys(state).forEach((k) => delete state[k]);
+    Object.assign(state, fresh.state);
+    world.systems = fresh.systems;
+    world.worlds = fresh.worlds;
+    world.asteroids = fresh.asteroids;
+    world.station = fresh.station;
+    world.rng = fresh.rng;
+    state.screen = 'title';
+  }
+
+  // The ship lives on the state so the driver and the renderer read it the
+  // same way: state.ship = { x, y, vx, vy, angle }.
+  state.ship = {
+    x: station.x,
+    y: station.y + 120,
+    vx: 0,
+    vy: 0,
+    angle: 0,
+  };
+  // The Shroud countdown and the opening log lines are true from the start,
+  // so the title screen already shows them.
+  state.shroudSeconds = (state.ship.x - CONFIG.shroudStartX) / CONFIG.shroudSpeed;
+  INTRO_LINES.forEach((line) => log(line, 'info'));
+
+  function nearestWorld(x, y, onlyUnscanned) {
     let best = null;
     let bestD = Infinity;
-    state.systems.forEach((system) => {
-      system.planets.forEach((planet) => {
-        if (planet.scanned) return;
-        const d = distance(state.ship.x, state.ship.y, planet.x, planet.y);
-        if (d < bestD) {
-          bestD = d;
-          best = planet;
-        }
-      });
+    world.worlds.forEach((w) => {
+      if (onlyUnscanned && w.scanned) return;
+      const d = Math.hypot(w.x - x, w.y - y);
+      if (d < bestD) {
+        bestD = d;
+        best = w;
+      }
     });
-    return best === null ? null : { planet: best, distance: bestD };
+    return best ? { world: best, dist: bestD } : null;
   }
 
-  function nearestStation() {
-    const home = state.systems[0];
-    return {
-      station: home.station,
-      distance: distance(state.ship.x, state.ship.y, home.station.x, home.station.y),
-    };
-  }
-
-  function nearestGiant() {
-    const voss = state.systems.find((s) => s.name === 'Voss');
-    const giant = voss.planets.find((p) => p.kind === 'giant');
-    return {
-      planet: giant,
-      distance: distance(state.ship.x, state.ship.y, giant.x, giant.y),
-    };
-  }
-
-  function completeScan(planet) {
-    planet.scanned = true;
+  function finishScan(w) {
+    w.scanned = true;
+    w.scanProgress = 0;
     state.stats.scanned += 1;
-    let events = EVENT_SCAN;
-    const label = `${planet.name} — ${planet.trait}`;
-    if (planet.hasBeacon) {
+    const gain = w.hazard ? CONFIG.dataHazard : CONFIG.dataNormal;
+    state.data += gain;
+    if (w.hazard) {
+      state.hull = Math.max(0, state.hull - CONFIG.hazardHull);
+      log(`${w.name} — ${w.line}`, 'warn');
+    } else {
+      log(`${w.name} — ${w.line}`, 'info');
+    }
+    if (w.anomaly === 'chart') {
+      state.data += CONFIG.anomalyBonus;
+      log(CHART_LINE, 'good');
+      state.banner = 'Old star chart — the beacons lie further east';
+      state.bannerAt = state.time;
+    } else if (w.anomaly === 'eddy') {
+      state.data += CONFIG.anomalyBonus;
+      state.shroudX -= CONFIG.shroudPushback;
+      log(EDDY_LINE, 'good');
+      state.banner = 'Shroud eddy — the wall falls back';
+      state.bannerAt = state.time;
+    }
+    if (w.beacon) {
       state.beacons += 1;
-      state.data += SCAN.dataBeacon;
-      log(`${planet.name}: ${pick(random, BEACON_LINES)}`, 'good');
-      log(`Beacons ${state.beacons} of ${BEACONS}.`, 'good');
-      spawnParticles(planet.x, planet.y, 26, '#ffd166', 120);
-      events |= EVENT_BEACON;
-    } else if (planet.finding === 'mineral') {
-      state.data += SCAN.dataMineral;
-      log(`Scanned ${label}. +${SCAN.dataMineral} data.`, 'info');
-    } else if (planet.finding === 'bio') {
-      state.data += SCAN.dataBio;
-      log(`Scanned ${label}. +${SCAN.dataBio} data.`, 'info');
-    } else if (planet.finding === 'hazard') {
-      state.data += SCAN.dataHazard;
-      state.hull = Math.max(0, state.hull - HULL.hazardScan);
-      log(`Scanned ${label}. +${SCAN.dataHazard} data, hull -${HULL.hazardScan}.`, 'warn');
-      spawnParticles(state.ship.x, state.ship.y, 14, '#ff6b6b', 90);
-      events |= EVENT_HIT;
-    } else if (planet.finding === 'anomaly') {
-      state.data += SCAN.dataAnomaly;
-      events |= EVENT_ANOMALY;
-      if (planet.anomaly === 'cache') {
-        const a = random() * TAU;
-        state.caches.push({
-          x: planet.x + Math.cos(a) * 320,
-          y: planet.y + Math.sin(a) * 320,
-          taken: false,
-        });
-        log(`Scanned ${label}. A fuel cache is marked nearby.`, 'good');
-      } else if (planet.anomaly === 'chart') {
-        state.chartRevealed = true;
-        log(`Scanned ${label}. An old star chart marks the beacon systems.`, 'good');
-      } else {
-        state.shroudCalmUntil = state.time + SHROUD.calmSeconds;
-        log(`Scanned ${label}. A shroud eddy holds the front for ${SHROUD.calmSeconds}s.`, 'good');
+      log(BEACON_LINE(w.name), 'good');
+      log(`Beacons ${state.beacons} of 5.`, 'good');
+      state.banner = `${w.name}: Beacon secured`;
+      state.bannerAt = state.time;
+      if (state.beacons >= CONFIG.beaconCount) {
+        log(ALL_BEACONS_LINE, 'good');
       }
     }
-    return events;
+    if (state.hull <= 0) endRun(false, 'Hull breach — Kestrel is lost.');
   }
 
-  function step(dt, input) {
-    if (state.won || state.over) return EVENT_NONE;
-    let events = EVENT_NONE;
+  function endRun(won, line) {
+    state.won = won;
+    state.over = true;
+    state.screen = won ? 'won' : 'lost';
+    state.endLine = line;
+    log(line, won ? 'good' : 'bad');
+  }
+
+  // One simulation step. input: { left, right, thrust, scan, navTarget }
+  // where navTarget is { x, y } in world space or null. Tap-to-fly is
+  // resolved by input.js before this runs: when no turn/thrust key is held,
+  // it fills left/right/thrust from the nav target.
+  function update(dt, input) {
+    if (state.screen !== 'playing') return;
     const ship = state.ship;
     state.time += dt;
 
     // Steering and thrust.
-    ship.angle += (input.turn ?? 0) * SHIP.turnSpeed * dt;
-    const wantThrust = Boolean(input.thrust) && state.fuel > 0;
-    ship.thrusting = wantThrust;
-    if (wantThrust) {
-      ship.vx += Math.cos(ship.angle) * SHIP.thrust * dt;
-      ship.vy += Math.sin(ship.angle) * SHIP.thrust * dt;
-      state.fuel = Math.max(0, state.fuel - FUEL.burnPerSecond * dt);
-      if (random() < 0.6) {
-        state.particles.push({
-          x: ship.x - Math.cos(ship.angle) * 16,
-          y: ship.y - Math.sin(ship.angle) * 16,
-          vx: -Math.cos(ship.angle) * 90 + range(random, -20, 20),
-          vy: -Math.sin(ship.angle) * 90 + range(random, -20, 20),
-          life: 0.35, maxLife: 0.35,
-          colour: '#7dd7ff', size: 2.5,
-        });
-      }
+    if (input.left) ship.angle -= CONFIG.turnRate * dt;
+    if (input.right) ship.angle += CONFIG.turnRate * dt;
+    let thrusting = false;
+    if (input.thrust && state.fuel > 0) {
+      ship.vx += Math.cos(ship.angle) * CONFIG.thrustAccel * dt;
+      ship.vy += Math.sin(ship.angle) * CONFIG.thrustAccel * dt;
+      state.fuel = Math.max(0, state.fuel - CONFIG.thrustFuel * dt);
+      thrusting = true;
     }
-
-    // Star gravity wells.
-    state.systems.forEach((system) => {
-      const d = distance(ship.x, ship.y, system.x, system.y);
-      if (d < STARS.gravityRange && d > system.starRadius + 10) {
-        const pull = STARS.gravity * (1 - d / STARS.gravityRange);
-        ship.vx += ((system.x - ship.x) / d) * pull * dt;
-        ship.vy += ((system.y - ship.y) / d) * pull * dt;
-      }
-    });
-
-    // Drag and speed cap.
-    const drag = Math.max(0, 1 - SHIP.drag * dt);
-    ship.vx *= drag;
-    ship.vy *= drag;
+    const damp = Math.exp(-CONFIG.damping * dt);
+    ship.vx *= damp;
+    ship.vy *= damp;
     const speed = Math.hypot(ship.vx, ship.vy);
-    if (speed > SHIP.maxSpeed) {
-      ship.vx = (ship.vx / speed) * SHIP.maxSpeed;
-      ship.vy = (ship.vy / speed) * SHIP.maxSpeed;
+    if (speed > CONFIG.maxSpeed) {
+      ship.vx = (ship.vx / speed) * CONFIG.maxSpeed;
+      ship.vy = (ship.vy / speed) * CONFIG.maxSpeed;
     }
     ship.x += ship.vx * dt;
     ship.y += ship.vy * dt;
-    state.stats.distance += speed * dt;
-    if (ship.invulnerable > 0) ship.invulnerable -= dt;
+    ship.x = clamp(ship.x, -900, 16800);
+    ship.y = clamp(ship.y, -1400, 1400);
+    state.distance += Math.hypot(ship.vx, ship.vy) * dt;
+    state.thrusting = thrusting;
 
-    // Map bounds: a soft wall at the Reach's edge.
-    if (ship.x < 40) { ship.x = 40; ship.vx = Math.abs(ship.vx) * 0.5; }
-    if (ship.x > MAP.width - 40) { ship.x = MAP.width - 40; ship.vx = -Math.abs(ship.vx) * 0.5; }
-    if (ship.y < 40) { ship.y = 40; ship.vy = Math.abs(ship.vy) * 0.5; }
-    if (ship.y > MAP.height - 40) { ship.y = MAP.height - 40; ship.vy = -Math.abs(ship.vy) * 0.5; }
-
-    // The Shroud advances, unless an eddy holds it.
-    if (state.time < state.shroudCalmUntil) {
-      // Held: the front waits.
-    } else {
-      state.shroudX += SHROUD.speed * dt;
-    }
-    state.inShroud = ship.x < state.shroudX + 30;
-    if (state.inShroud) {
-      state.hull = Math.max(0, state.hull - HULL.stormPerSecond * dt);
-    }
-
-    // Solar flares: warned, then they land.
-    state.systems.forEach((system) => {
-      if (system.flaring) {
-        if (state.time >= system.flareAt) {
-          system.flaring = false;
-          system.flareAt = state.time + STARS.flareEvery + range(random, 0, 10);
-          state.stats.flares += 1;
-          if (distance(ship.x, ship.y, system.x, system.y) < STARS.flareRange) {
-            state.hull = Math.max(0, state.hull - HULL.flareHit);
-            log(`Solar flare from ${system.name}. Hull -${HULL.flareHit}.`, 'bad');
-            spawnParticles(ship.x, ship.y, 18, '#ff9f43', 130);
-            events |= EVENT_FLARE | EVENT_HIT;
-          }
+    // Asteroids drift on their orbits; a hit costs hull and bounces the ship.
+    world.asteroids.forEach((a) => {
+      const sys = world.systems[a.system];
+      a.angle += a.speed * dt;
+      a.x = sys.x + Math.cos(a.angle) * a.orbit;
+      a.y = sys.y + Math.sin(a.angle) * a.orbit * 0.6;
+    });
+    if (state.time >= state.strikeImmuneUntil) {
+      for (const a of world.asteroids) {
+        const d = Math.hypot(a.x - ship.x, a.y - ship.y);
+        if (d < a.r + CONFIG.shipRadius) {
+          state.hull = Math.max(0, state.hull - CONFIG.asteroidDamage);
+          state.stats.strikes += 1;
+          state.strikeImmuneUntil = state.time + CONFIG.strikeCooldown;
+          const push = Math.atan2(ship.y - a.y, ship.x - a.x);
+          ship.vx = Math.cos(push) * 140;
+          ship.vy = Math.sin(push) * 140;
+          a.angle += 0.6;
+          log('Asteroid strike. Hull -5.', 'bad');
+          state.banner = 'Asteroid strike — hull -5';
+          state.bannerAt = state.time;
+          break;
         }
-      } else if (state.time >= system.flareAt - STARS.flareWarn) {
-        system.flaring = true;
-        system.flareWarnAt = state.time;
-      }
-    });
-
-    // Asteroids drift and hit.
-    state.systems.forEach((system) => {
-      system.asteroids.forEach((rock) => {
-        rock.x += rock.vx * dt;
-        rock.y += rock.vy * dt;
-        rock.angle += rock.spin * dt;
-        if (rock.x < system.x - 620) rock.vx = Math.abs(rock.vx);
-        if (rock.x > system.x + 620) rock.vx = -Math.abs(rock.vx);
-        if (rock.y < system.y - 620) rock.vy = Math.abs(rock.vy);
-        if (rock.y > system.y + 620) rock.vy = -Math.abs(rock.vy);
-        if (ship.invulnerable <= 0 && distance(ship.x, ship.y, rock.x, rock.y) < rock.radius + SHIP.radius) {
-          state.hull = Math.max(0, state.hull - HULL.asteroidHit);
-          ship.invulnerable = 1.5;
-          const a = angleTo(rock.x, rock.y, ship.x, ship.y);
-          ship.vx += Math.cos(a) * 120;
-          ship.vy += Math.sin(a) * 120;
-          log(`Asteroid strike. Hull -${HULL.asteroidHit}.`, 'bad');
-          spawnParticles(ship.x, ship.y, 16, '#ff6b6b', 110);
-          events |= EVENT_HIT;
-        }
-      });
-    });
-
-    // Docking at Meridian Station: fuel, repairs, and the run home.
-    const station = nearestStation();
-    state.docked = station.distance < SHIP.dockRange && speed < 90;
-    if (state.docked) {
-      if (state.fuel < FUEL.max) {
-        state.fuel = Math.min(FUEL.max, state.fuel + FUEL.stationRate * dt);
-        events |= EVENT_DOCK;
-      }
-      if (state.hull < HULL.max && state.data >= 1) {
-        const repair = Math.min(HULL.repairRate * dt, HULL.max - state.hull, state.data / HULL.repairCost);
-        state.hull += repair;
-        state.data -= repair * HULL.repairCost;
-      }
-      if (state.beacons >= BEACONS && !state.won) {
-        state.won = true;
-        events |= EVENT_WIN;
-        log('Charter complete. The Reach is mapped. Welcome home, pilot.', 'good');
       }
     }
-
-    // Gas-giant scooping: slow and close fills the tanks.
-    const giant = nearestGiant();
-    state.scooping = giant.distance < SHIP.scoopRange && speed < 130 && state.fuel < FUEL.max;
-    if (state.scooping) {
-      state.fuel = Math.min(FUEL.max, state.fuel + FUEL.scoopRate * dt);
-      events |= EVENT_SCOOP;
-    }
-
-    // Fuel caches.
-    state.caches.forEach((cache) => {
-      if (!cache.taken && distance(ship.x, ship.y, cache.x, cache.y) < 34) {
-        cache.taken = true;
-        state.fuel = Math.min(FUEL.max, state.fuel + FUEL.cacheAmount);
-        log(`Fuel cache recovered. +${FUEL.cacheAmount} fuel.`, 'good');
-        spawnParticles(cache.x, cache.y, 20, '#3ddc97', 100);
-        events |= EVENT_CACHE;
-      }
-    });
-
-    // Scanning: hold the scan on the nearest uncharted world in range.
-    const near = nearestUnscannedPlanet();
-    const inRange = near !== null && near.distance < SHIP.scanRange;
-    if (Boolean(input.scan) && inRange && !state.inShroud) {
-      if (state.scan.planet !== near.planet) {
-        state.scan.planet = near.planet;
-        state.scan.progress = 0;
-        events |= EVENT_SCAN_START;
-      }
-      state.scan.progress += dt / SCAN.seconds;
-      if (state.scan.progress >= 1) {
-        state.scan.progress = 0;
-        state.scan.planet = null;
-        events |= completeScan(near.planet);
-      }
-    } else {
-      if (state.scan.planet !== null) {
-        state.scan.progress = Math.max(0, state.scan.progress - SCAN.decayPerSecond * dt);
-        if (state.scan.progress === 0) state.scan.planet = null;
-      }
-    }
-
-    // Particles age.
-    state.particles = state.particles.filter((p) => {
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.life -= dt;
-      return p.life > 0;
-    });
-
-    // Endings.
     if (state.hull <= 0) {
-      state.over = 'hull';
-      events |= EVENT_OVER;
-      log('Hull failure. The Kestrel goes dark.', 'bad');
-    } else if (state.fuel <= 0 && speed < 6 && !state.docked && !state.scooping) {
-      state.over = 'adrift';
-      events |= EVENT_OVER;
-      log('Tanks dry. Adrift in the Reach.', 'bad');
+      endRun(false, 'Hull breach — Kestrel is lost.');
+      return;
     }
-    return events;
+
+    // Docking at Meridian Station: slow and close refuels and repairs.
+    const st = world.station;
+    const dockD = Math.hypot(st.x - ship.x, st.y - ship.y);
+    const curSpeed = Math.hypot(ship.vx, ship.vy);
+    state.docked = dockD < CONFIG.dockRadius && curSpeed < CONFIG.dockSpeed;
+    if (state.docked) {
+      state.fuel = Math.min(CONFIG.fuelMax, state.fuel + CONFIG.dockFuelRate * dt);
+      state.hull = Math.min(CONFIG.hullMax, state.hull + CONFIG.dockRepairRate * dt);
+      state.status = DOCK_LINE;
+      if (state.beacons >= CONFIG.beaconCount) {
+        endRun(true, 'Charter complete. The Reach is mapped. Welcome home, pilot.');
+        return;
+      }
+    }
+
+    // Scooping at a gas giant refuels while near it.
+    state.scooping = false;
+    world.worlds.forEach((w) => {
+      if (!w.scoop) return;
+      if (Math.hypot(w.x - ship.x, w.y - ship.y) < w.r + CONFIG.scoopRange) {
+        state.scooping = true;
+        state.fuel = Math.min(CONFIG.fuelMax, state.fuel + CONFIG.scoopRate * dt);
+      }
+    });
+    if (state.scooping && !state.docked) state.status = SCOOP_LINE;
+
+    // Scanning: hold near a world to chart it.
+    state.scanning = null;
+    const near = nearestWorld(ship.x, ship.y, false);
+    if (near && near.dist < near.world.r + CONFIG.scanRange && !near.world.scanned) {
+      const w = near.world;
+      if (input.scan) {
+        w.scanProgress += dt / CONFIG.scanTime;
+        state.scanning = { world: w, progress: Math.min(1, w.scanProgress) };
+        if (w.scanProgress >= 1) finishScan(w);
+      } else {
+        w.scanProgress = Math.max(0, w.scanProgress - (dt / CONFIG.scanTime) * 2);
+      }
+    } else {
+      world.worlds.forEach((w) => {
+        if (!w.scanned) w.scanProgress = Math.max(0, w.scanProgress - (dt / CONFIG.scanTime) * 2);
+      });
+    }
+
+    // The Shroud advances from the west.
+    state.shroudX += CONFIG.shroudSpeed * dt;
+    state.shroudSeconds = Math.max(0, (ship.x - state.shroudX) / CONFIG.shroudSpeed);
+    if (state.shroudX >= ship.x - 10) {
+      endRun(false, 'The Shroud took the Kestrel.');
+      return;
+    }
+
+    // Status line and warnings.
+    if (!state.docked && !state.scooping) {
+      if (state.fuel <= 0 && curSpeed < 8) {
+        endRun(false, 'Out of fuel, adrift in the dark.');
+        return;
+      }
+      if (state.fuel <= CONFIG.fuelWarn) state.status = 'Fuel low — scoop a gas giant or dock at the station.';
+      else if (state.shroudSeconds < 30) state.status = 'The Shroud is close — keep moving east.';
+      else if (state.beacons >= CONFIG.beaconCount) state.status = 'All beacons secured — dock at Meridian Station.';
+      else state.status = '';
+    }
+    if (state.banner && state.time - state.bannerAt > 4) state.banner = null;
   }
 
-  function reset() {
-    const fresh = createWorld(seed);
-    // Rebuild in place so every holder of `state` keeps working.
-    Object.keys(state).forEach((k) => delete state[k]);
-    Object.assign(state, fresh.state);
-  }
+  // Expose the helpers the renderer and the autopilot need.
+  world.fmtClock = fmtClock;
+  world.angleDiff = angleDiff;
+  world.nearestWorld = nearestWorld;
+  world.endRun = endRun;
 
-  build();
-
-  return {
-    state,
-    step,
-    reset,
-    log,
-    nearestUnscannedPlanet,
-    nearestStation,
-    nearestGiant,
-    distance,
-    angleTo,
-    angleDelta,
-  };
+  return world;
 }

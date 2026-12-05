@@ -1,115 +1,72 @@
-// FARLIGHT — every tuning number, colour and label in one place.
-// The playfield is a fixed 1280x720 logical area; the renderer scales it to the
-// window, so no rule below depends on the screen size.
+// Tuning and colours for FARLIGHT. One place holds every number the rules
+// and the renderer agree on, so balancing is a single edit here.
+export const CONFIG = {
+  viewW: 1280,
+  viewH: 720,
 
-export const FIELD = { width: 1280, height: 720 };
+  // Flight
+  turnRate: 3.4, // rad per second
+  thrustAccel: 300, // px per second squared
+  damping: 0.55, // velocity decay per second
+  maxSpeed: 320,
+  thrustFuel: 2.4, // fuel per second of thrust
+  fuelMax: 100,
+  hullMax: 100,
+  shipRadius: 10,
 
-/** The simulation's fixed step, in seconds: 60 updates a second whatever the display's rate. */
-export const STEP = 1 / 60;
-
-/** The charted region of the Veridia Reach, in world units. */
-export const MAP = { width: 4800, height: 3000 };
-
-export const SHIP = {
-  radius: 14,
-  turnSpeed: 3.4, // radians per second
-  thrust: 240, // world units per second squared
-  drag: 0.12, // velocity lost per second while coasting
-  maxSpeed: 430,
-  scanRange: 170, // world units from a planet's centre to hold a scan
-  dockRange: 120, // world units from the station to dock
-  scoopRange: 210, // world units from a gas giant's centre to scoop fuel
-};
-
-export const FUEL = {
-  max: 100,
-  burnPerSecond: 0.9, // at full thrust
-  stationRate: 12, // per second while docked at a station
-  scoopRate: 7, // per second while scooping a gas giant
-  cacheAmount: 30, // fuel a cache pickup restores
-  lowWarning: 25,
-};
-
-export const HULL = {
-  max: 100,
-  asteroidHit: 5,
-  flareHit: 8,
-  hazardScan: 5, // hull lost scanning a hazardous world
-  stormPerSecond: 2, // hull lost per second inside the Shroud
-  repairRate: 12, // per second while docked at a station
-  repairCost: 1, // data spent per hull point repaired
-  lowWarning: 30,
-};
-
-export const SCAN = {
-  seconds: 2.5, // hold-to-scan time on a world
-  decayPerSecond: 0.6, // progress lost per second out of range
-  dataMineral: 40,
-  dataBio: 65,
+  // Scanning
+  scanRange: 130, // beyond a world's radius
+  scanTime: 1.6, // seconds of holding to chart a world
+  dataNormal: 40,
   dataHazard: 80,
-  dataBeacon: 120,
-  dataAnomaly: 55,
+  hazardHull: 5,
+  anomalyBonus: 20,
+
+  // Fuel and repair
+  scoopRate: 30, // fuel per second near a gas giant
+  scoopRange: 60, // beyond a gas giant's radius
+  dockRadius: 90,
+  dockSpeed: 60, // must be slower than this to dock
+  dockFuelRate: 25,
+  dockRepairRate: 10,
+  fuelWarn: 30,
+  hullWarn: 25,
+
+  // Asteroids
+  asteroidCount: 5, // per system
+  asteroidOrbit: 520,
+  asteroidRadius: 14,
+  asteroidDamage: 5,
+  strikeCooldown: 1.0,
+
+  // The Shroud
+  shroudStartX: -1500,
+  shroudSpeed: 5.5, // px per second, eastward: reaches Meridian Station at ~209 s
+  shroudPushback: 700, // px the eddy pushes the wall back
+
+  // World layout
+  systemGap: 2600,
+  worldCount: 12,
+  beaconCount: 5,
 };
 
-/** The Shroud: a wall of dead signal advancing from the map's west edge. */
-export const SHROUD = {
-  startX: -300, // world x where the front begins
-  speed: 9, // world units per second
-  calmSeconds: 30, // how long an anomaly's calm holds the front
+export const COLORS = {
+  space: '#070b16',
+  spaceEdge: '#0b1226',
+  star: '#ffffff',
+  gold: '#f5c04e',
+  goldDim: '#c9a24a',
+  amber: '#ffb347',
+  green: '#5cd67f',
+  greenDim: '#3f9e5c',
+  red: '#ff5c5c',
+  redDim: '#b03a3a',
+  white: '#e8ecf4',
+  dim: '#9aa3b8',
+  faint: '#6b7488',
+  panel: 'rgba(10, 16, 32, 0.72)',
+  panelEdge: '#26314f',
+  hull: '#dfe6f2',
+  shroud: '#a03d8f',
+  navLine: '#f5c04e',
 };
-
-export const STARS = {
-  flareEvery: 26, // seconds between a star's flares
-  flareWarn: 3, // seconds of warning ring before a flare lands
-  flareRange: 280, // world units from the star a flare reaches
-  gravity: 26, // pull inside a star's well, world units per second squared
-  gravityRange: 320,
-};
-
-export const BEACONS = 5; // Charter Beacons to secure before the run home
-
-export const ASTEROID = {
-  fieldCount: 2,
-  perField: 18,
-  radiusMin: 9,
-  radiusMax: 22,
-  driftMax: 10,
-};
-
-/** Seconds of real play the win screen counts as the run's time. */
-export const PALETTE = {
-  space: '#070a16',
-  spaceEdge: '#0b1024',
-  star: '#e8ecf7',
-  starDim: '#8b93b8',
-  nebulaA: '#1c2450',
-  nebulaB: '#3a1c4d',
-  nebulaC: '#0e2a33',
-  ship: '#ffd166',
-  shipGlow: '#ff9f43',
-  thrust: '#7dd7ff',
-  fuel: '#3ddc97',
-  hull: '#ff6b6b',
-  data: '#7dd7ff',
-  beacon: '#ffd166',
-  station: '#9be7ff',
-  gasGiant: '#e8a34c',
-  panel: 'rgba(10, 15, 32, 0.82)',
-  panelEdge: '#2a3556',
-  text: '#eef1f5',
-  muted: '#8b93b8',
-  dim: '#5b6480',
-  shroud: '#120a24',
-  shroudEdge: '#7b2fbe',
-  scanRing: '#7dd7ff',
-  logGood: '#3ddc97',
-  logWarn: '#ffb454',
-  logBad: '#ff6b6b',
-  title: '#ffd166',
-};
-
-export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-export const FONT_MONO = '"SF Mono", ui-monospace, "Cascadia Mono", Menlo, monospace';
-
-/** Where the best charter is kept between visits (this browser only). */
-export const BEST_KEY = 'farlight.best';

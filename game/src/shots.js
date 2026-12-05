@@ -1,196 +1,166 @@
-// The screenshot scenes behind ?shot=start|play|discovery|end. Each one plays the
-// real rules forward from a fresh world for a fixed time or until a goal, steered
-// by a simple autopilot (point at the goal, burn when lined up, brake when close,
-// hold the scan in range, refuel before the tanks run dry), so every frame is
-// what a real game looks like and the same seed always gives the same frame.
-import { BEACONS, FUEL, SHIP, STEP } from './config.js';
-import { EVENT_OVER, EVENT_WIN } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WON } from './render.js';
+// Staged scenes and the autopilot for FARLIGHT. The autopilot flies the
+// exact same world.update the browser loop drives, on a fixed timestep, so
+// the staged screenshots show real play and the seed sweep measures the real
+// game. No browser globals at import time.
+import { CONFIG } from './config.js';
 
-const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
-const LIMIT_SECONDS = 900;
-const SAMPLE_HZ = 60;
+const DT = 1 / 30;
 
-/** The pilot's goal for this step: a point to fly to, or a planet to scan. */
-function pickGoal(world) {
-  const state = world.state;
-  if (state.beacons >= BEACONS) {
-    const home = world.nearestStation();
-    return { kind: 'station', x: home.station.x, y: home.station.y, planet: null };
-  }
-  // A battered hull is repaired at Meridian Station: fly home before it fails.
-  if (state.hull < 60) {
-    const home = world.nearestStation();
-    return { kind: 'station', x: home.station.x, y: home.station.y, planet: null };
-  }
-  if (state.fuel < 35) {
-    const home = world.nearestStation();
-    const giant = world.nearestGiant();
-    if (home.distance <= giant.distance) {
-      return { kind: 'station', x: home.station.x, y: home.station.y, planet: null };
-    }
-    return { kind: 'giant', x: giant.planet.x, y: giant.planet.y, planet: giant.planet };
-  }
-  const near = world.nearestUnscannedPlanet();
-  if (near === null) {
-    const home = world.nearestStation();
-    return { kind: 'station', x: home.station.x, y: home.station.y, planet: null };
-  }
-  return { kind: 'planet', x: near.planet.x, y: near.planet.y, planet: near.planet };
+function clampAngle(d) {
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
 }
 
-/** One frame of pilot input: steer, burn, brake, scan — and get out of danger. */
-function pilotInput(world, goal) {
-  const state = world.state;
-  const ship = state.ship;
-  const dx = goal.x - ship.x;
-  const dy = goal.y - ship.y;
+// Steer toward a point: turn at full rate, thrust when roughly on course,
+// ease off close in while fast so the ship can settle.
+function steerTo(ship, tx, ty) {
+  const dx = tx - ship.x;
+  const dy = ty - ship.y;
   const dist = Math.hypot(dx, dy);
   const speed = Math.hypot(ship.vx, ship.vy);
-
-  // A flaring star: run straight away from it until out of range. The warning
-  // ring only shows in the last 3 seconds, so start moving when a flare is
-  // five seconds out and the ship is anywhere near the star.
-  for (const system of state.systems) {
-    if (!system.flaring && system.flareAt - state.time > 5) continue;
-    const d = Math.hypot(ship.x - system.x, ship.y - system.y);
-    if (d < 420) {
-      const want = Math.atan2(ship.y - system.y, ship.x - system.x);
-      const delta = world.angleDelta(ship.angle, want);
-      return { turn: Math.abs(delta) < 0.08 ? 0 : Math.sign(delta), thrust: Math.abs(delta) < 0.7, scan: false };
-    }
-  }
-
-  // An asteroid close ahead: blend the goal direction with away from the rock;
-  // a rock right on top of the ship gets fled from outright.
-  let nearestRock = null;
-  let nearestRockDist = 180;
-  for (const system of state.systems) {
-    for (const rock of system.asteroids) {
-      const d = Math.hypot(rock.x - ship.x, rock.y - ship.y);
-      if (d < nearestRockDist) {
-        nearestRockDist = d;
-        nearestRock = rock;
-      }
-    }
-  }
-  if (nearestRock !== null && nearestRockDist < 70) {
-    const want = Math.atan2(ship.y - nearestRock.y, ship.x - nearestRock.x);
-    const delta = world.angleDelta(ship.angle, want);
-    return { turn: Math.abs(delta) < 0.08 ? 0 : Math.sign(delta), thrust: Math.abs(delta) < 0.7, scan: false };
-  }
-  let wantX = dx;
-  let wantY = dy;
-  if (nearestRock !== null) {
-    const awayX = ship.x - nearestRock.x;
-    const awayY = ship.y - nearestRock.y;
-    const awayLen = Math.hypot(awayX, awayY) || 1;
-    const weight = ((180 - nearestRockDist) / 180) * 4;
-    const goalLen = dist || 1;
-    wantX = (dx / goalLen) + (awayX / awayLen) * weight;
-    wantY = (dy / goalLen) + (awayY / awayLen) * weight;
-  }
-
-  // Scanning: hold still-ish in range and hold the scan.
-  if (goal.kind === 'planet' && dist < SHIP.scanRange - 10) {
-    if (speed > 50) {
-      // Kill drift first: burn against the velocity.
-      const want = Math.atan2(-ship.vy, -ship.vx);
-      const delta = world.angleDelta(ship.angle, want);
-      return {
-        turn: Math.abs(delta) < 0.08 ? 0 : Math.sign(delta),
-        thrust: Math.abs(delta) < 0.7,
-        scan: false,
-      };
-    }
-    return { turn: 0, thrust: false, scan: true };
-  }
-
-  // Steering: turn toward the goal (or the veer around a rock), burn when lined
-  // up, brake when close and fast. The station approach is gentle: docking
-  // needs the ship slow, so start braking early when the goal is home.
-  let want = Math.atan2(wantY, wantX);
-  let thrust = false;
-  const brakeDist = goal.kind === 'station' ? 400 : 200;
-  const brakeSpeed = goal.kind === 'station' ? 80 : 150;
-  if (dist < brakeDist && speed > brakeSpeed) {
-    // Overshooting: burn against the velocity.
-    want = Math.atan2(-ship.vy, -ship.vx);
-    thrust = true;
-  } else if (dist > 120 || speed < 70) {
-    thrust = true;
-  }
-  const delta = world.angleDelta(ship.angle, want);
-  return {
-    turn: Math.abs(delta) < 0.08 ? 0 : Math.sign(delta),
-    thrust: thrust && Math.abs(delta) < 0.7,
-    scan: false,
-  };
+  const want = Math.atan2(dy, dx);
+  const diff = clampAngle(want - ship.angle);
+  const input = { left: false, right: false, thrust: false, scan: false, navTarget: null };
+  if (diff > 0.1) input.right = true;
+  else if (diff < -0.1) input.left = true;
+  // Cruise at ~210 px/s: thrust only while under the cruise speed (or while
+  // slow close in), so the ship coasts on damping instead of burning fuel
+  // at full throttle the whole way.
+  if (Math.abs(diff) < 0.7 && speed < 210 && (dist > 150 || speed < 120)) input.thrust = true;
+  return { input, dist, speed };
 }
 
-/**
- * Set `world` to the named scene (start, play, discovery or end; any other name
- * is start) and return the screen to draw over it.
- */
-export function stageShot(name, world) {
-  world.reset();
-  const state = world.state;
-  if (name !== 'play' && name !== 'discovery' && name !== 'end') {
-    for (let i = 0; i < START_SECONDS / STEP; i += 1) world.step(STEP, { turn: 0, thrust: false, scan: false });
-    return { screen: SCREEN_TITLE };
+function nearestScoop(world, ship) {
+  let best = null;
+  let bestD = Infinity;
+  world.worlds.forEach((w) => {
+    if (!w.scoop) return;
+    const d = Math.hypot(w.x - ship.x, w.y - ship.y);
+    if (d < bestD) {
+      bestD = d;
+      best = w;
+    }
+  });
+  return best ? { world: best, dist: bestD } : null;
+}
+
+// One autopilot decision: returns the input for this step.
+function pilotInput(world) {
+  const s = world.state;
+  const ship = s.ship;
+
+  // Fuel first, always: a ship that runs dry on the way home loses with all
+  // five beacons in the hold. Refuel at the nearest gas giant (or the
+  // station if it is closer) until the tanks are over 85.
+  if (s.fuel < 40) {
+    const scoop = nearestScoop(world, ship);
+    const stationD = Math.hypot(world.station.x - ship.x, world.station.y - ship.y);
+    if (scoop && scoop.dist < stationD) {
+      const { input, dist } = steerTo(ship, scoop.world.x, scoop.world.y);
+      if (dist < scoop.world.r + CONFIG.scoopRange) {
+        // Sit on the giant and scoop until the tanks are full.
+        return { left: false, right: false, thrust: false, scan: false, navTarget: null };
+      }
+      return input;
+    }
+    const { input } = steerTo(ship, world.station.x, world.station.y);
+    return input;
   }
 
-  const goalSeconds = name === 'play' ? PLAY_SECONDS : LIMIT_SECONDS;
-  const steps = Math.floor(goalSeconds * SAMPLE_HZ);
-  let lastGoal = null;
-  let stuckFor = 0;
-  let lastDist = Infinity;
-  const skipped = new Set();
-  for (let i = 0; i < steps; i += 1) {
-    let goal = pickGoal(world);
-    // If the pilot makes no progress toward its goal, skip that world for a while.
-    const dist = Math.hypot(goal.x - state.ship.x, goal.y - state.ship.y);
-    if (goal.planet !== null && goal.planet !== lastGoal) {
-      lastGoal = goal.planet;
-      stuckFor = 0;
-      lastDist = dist;
+  // All beacons secured: go home and dock.
+  if (s.beacons >= CONFIG.beaconCount) {
+    const st = world.station;
+    const d = Math.hypot(st.x - ship.x, st.y - ship.y);
+    const speed = Math.hypot(ship.vx, ship.vy);
+    if (d < CONFIG.dockRadius && speed < CONFIG.dockSpeed) {
+      return { left: false, right: false, thrust: false, scan: false, navTarget: null };
     }
-    if (dist < lastDist - 2) {
-      lastDist = dist;
-      stuckFor = 0;
-    } else {
-      stuckFor += STEP;
-    }
-    if (stuckFor > 20 && goal.planet !== null) {
-      skipped.add(goal.planet);
-      stuckFor = 0;
-    }
-    if (goal.planet !== null && skipped.has(goal.planet)) {
-      // Fall back to the nearest uncharted world that is not skipped.
-      const near = world.nearestUnscannedPlanet();
-      if (near !== null && near.planet !== goal.planet) {
-        goal = { kind: 'planet', x: near.planet.x, y: near.planet.y, planet: near.planet };
-      }
-    }
-    const events = world.step(STEP, pilotInput(world, goal));
-    if (events & EVENT_WIN) return { screen: SCREEN_WON };
-    if (events & EVENT_OVER) return { screen: SCREEN_OVER };
-    if (name === 'discovery' && state.beacons >= 1 && state.stats.scanned >= 2) {
-      // Let the pilot fly on toward the next world for a while, so the frame
-      // shows the ship in flight with the beacon already in the log — not the
-      // same held position as the play shot.
-      for (let j = 0; j < 12 / STEP; j += 1) {
-        const next = pickGoal(world);
-        const events2 = world.step(STEP, pilotInput(world, next));
-        if (events2 & EVENT_WIN) return { screen: SCREEN_WON };
-        if (events2 & EVENT_OVER) return { screen: SCREEN_OVER };
-      }
-      return { screen: SCREEN_PLAY };
-    }
-    if (name === 'play' && i >= PLAY_SECONDS / STEP) break;
+    // Gentle approach: only thrust while slow and aligned.
+    const { input } = steerTo(ship, st.x, st.y);
+    if (d < 220 && speed > 45) input.thrust = false;
+    return input;
   }
-  if (state.won) return { screen: SCREEN_WON };
-  if (state.over !== null) return { screen: SCREEN_OVER };
-  return { screen: SCREEN_PLAY };
+
+  // Otherwise: fly to the nearest unscanned world and scan it.
+  const near = world.nearestWorld(ship.x, ship.y, true);
+  if (!near) {
+    // Nothing left to scan but beacons remain (should not happen): head east.
+    return steerTo(ship, ship.x + 800, ship.y).input;
+  }
+  const w = near.world;
+  const { input, dist } = steerTo(ship, w.x, w.y);
+  if (dist < w.r + CONFIG.scanRange) {
+    // In range: hold still and scan instead of flying through the world.
+    return { left: false, right: false, thrust: false, scan: true, navTarget: null };
+  }
+  return input;
+}
+
+// Fly the world headlessly until it ends or the step budget runs out.
+// Returns the final screen: 'won', 'lost', or 'playing'.
+export function runAutopilot(world, maxSeconds = 600) {
+  const steps = Math.floor(maxSeconds / DT);
+  for (let i = 0; i < steps; i += 1) {
+    if (world.state.over) break;
+    // Refuelling pause: while scooping, hold still until the tanks refill.
+    const s = world.state;
+    const input = pilotInput(world);
+    world.update(DT, input);
+    if (s.scooping && s.fuel < 85 && s.beacons < CONFIG.beaconCount) {
+      // Keep scooping: stay put next to the giant.
+      let guard = 0;
+      while (s.fuel < 85 && !s.over && guard < 30 * 60) {
+        world.update(DT, { left: false, right: false, thrust: false, scan: false, navTarget: null });
+        guard += 1;
+      }
+    }
+  }
+  return world.state.screen;
+}
+
+// Stage one named scene on a fresh world and hand back a small scene object
+// the renderer and the driver use. The world keeps simulating only where the
+// scene needs it; 'end' flies the whole run with the autopilot.
+export function stageShot(name, world) {
+  const s = world.state;
+  if (name === 'start') {
+    s.screen = 'title';
+    return { screen: 'title', name };
+  }
+  if (name === 'play') {
+    world.start();
+    // Fly until about 25 s in, mid-scan on the next world after the first —
+    // far enough into the scan that the dashed ring reads on camera.
+    const steps = Math.floor(90 / DT);
+    for (let i = 0; i < steps; i += 1) {
+      if (s.over) break;
+      if (s.time >= 25 && s.stats.scanned >= 1 && s.scanning && s.scanning.progress > 0.4) break;
+      world.update(DT, pilotInput(world));
+    }
+    return { screen: 'playing', name };
+  }
+  if (name === 'discovery') {
+    world.start();
+    // Fly further out — mid-scan on a later world, several scans in.
+    const steps = Math.floor(150 / DT);
+    for (let i = 0; i < steps; i += 1) {
+      if (s.over) break;
+      if (s.time >= 55 && s.stats.scanned >= 4 && s.scanning && s.scanning.progress > 0.4) break;
+      world.update(DT, pilotInput(world));
+    }
+    // The banner shows the latest scan line, like a discovery callout.
+    const lastScan = [...s.log].reverse().find((e) => e.text.includes('—'));
+    if (lastScan) {
+      s.banner = lastScan.text;
+      s.bannerAt = s.time;
+    }
+    return { screen: 'playing', name };
+  }
+  if (name === 'end') {
+    world.start();
+    const screen = runAutopilot(world, 600);
+    return { screen, name };
+  }
+  throw new Error(`unknown shot ${name}`);
 }

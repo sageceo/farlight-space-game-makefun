@@ -18,7 +18,8 @@ Then open http://localhost:8080 in a desktop browser. No build step, no network 
 
 - **WASD / arrows** — fly (rotate and thrust; the ship drifts, so fly ahead of it)
 - **Hold SPACE** (or hold the mouse button) — scan a world in range
-- **Click a world** — mark it as your navigation target
+- **Click a world** — mark it as your navigation target; the ship flies there on its own (tap-to-fly)
+- **Tap anywhere** — on a phone or touch screen, tap where to go and the ship steers and thrusts there by itself; hold your finger down to scan
 - **P / ESC** — pause · **M** — sound on/off
 
 Scan worlds to log discoveries and data. Beacons hide on five worlds; an old star chart or a shroud eddy found by scanning can change your route. Dock at Meridian Station to refuel and repair. Run out of fuel adrift, or lose your hull, and the run ends.
